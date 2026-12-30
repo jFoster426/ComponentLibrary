@@ -195,7 +195,7 @@ MENU_ELLIPSIS: Final[str] = "\u2026"
 MSG_OPEN_LINK_INVALID: Final[str] = "Not a web or HTML link: {text}"
 MSG_OPEN_LINK_FAILED: Final[str] = "Could not open {url}"
 # Columns whose suggestions are the distinct values already present in that column.
-COLUMN_VALUE_COMPLETION_COLUMNS: Final[tuple[str, ...]] = ("CreatedBy", "Manufacturer 1", "Vendor 1")
+COLUMN_VALUE_COMPLETION_COLUMNS: Final[tuple[str, ...]] = ("CreatedBy", "Manufacturer 1")
 COMPLETION_REFRESH_DELAY_MS: Final[int] = 0  # coalesce bursts of edits into one rebuild
 # Columns that suggest Altium parameter references ("=Value", "=Manufacturer 1 Part Number", ...).
 PARAMETER_REFERENCE_COMPLETION_COLUMNS: Final[tuple[str, ...]] = ("Comment",)
@@ -248,6 +248,12 @@ STATUS_NO_CHANGES: Final[str] = "No unsaved changes"
 STATUS_CHANGES: Final[str] = "Unsaved changes: {cells} cell(s) modified in {rows} row(s), {added} row(s) added"
 CLOSE_SAVE_FAILED_TITLE: Final[str] = "Save Failed"
 MSG_CLOSE_SAVE_FAILED: Final[str] = "Your changes could not be saved to '{path}'.\n\nClose anyway and discard them?"
+FILE_CHANGED_ON_DISK_TITLE: Final[str] = "File Changed on Disk"
+MSG_FILE_CHANGED_ON_DISK: Final[str] = (
+    "'{path}' was changed outside this program after it was loaded (for example by a git pull or merge).\n\n"
+    "Saving now would overwrite those changes with this window's older copy of the file.\n\n"
+    "Overwrite it anyway?"
+)
 
 # --- CSV I/O (Apache Commons CSV CSVFormat.DEFAULT semantics) ---------------------
 CSV_ENCODING: Final[str] = "utf-8"  # Java 18+ FileReader/FileWriter default (JEP 400)
@@ -680,6 +686,15 @@ def _requires_quotes(value: str, is_first_in_record: bool) -> bool:
     if any(char in (CSV_CR, CSV_LF, CSV_QUOTE, CSV_DELIMITER) for char in value):
         return True
     return value[-1] <= CSV_MINIMAL_QUOTE_TRAILING_MAX
+
+
+def _file_stamp(path: str) -> tuple[int, int] | None:
+    """(mtime_ns, size) of a file, or None if it cannot be read: detects changes made by other programs."""
+    try:
+        info = Path(path).stat()
+    except OSError:
+        return None
+    return info.st_mtime_ns, info.st_size
 
 
 def format_csv_record(values: Sequence[str]) -> str:
@@ -1156,6 +1171,7 @@ class CsvGuiApp(QMainWindow):
         super().__init__(parent)
         self._column_names: tuple[str, ...] = tuple(column_names)
         self._current_file_name: str = ""
+        self._disk_stamp: tuple[int, int] | None = None  # (mtime_ns, size) of the file as loaded/saved
         self.setWindowTitle(APP_WINDOW_TITLE)
 
         self._model = CsvTableModel(self._column_names, self)
@@ -1664,6 +1680,7 @@ class CsvGuiApp(QMainWindow):
             self._show_message(MSG_UNEXPECTED_ERROR.format(error=error))
             return False
         self._current_file_name = path
+        self._disk_stamp = _file_stamp(path)
         self._update_change_display()
         for message in repairs:
             self._show_message(message)
@@ -1692,6 +1709,17 @@ class CsvGuiApp(QMainWindow):
         if not path or not Path(path).is_file():
             self._show_message(MSG_FILE_NOT_FOUND.format(path=path))
             return False
+        if _file_stamp(path) != self._disk_stamp:
+            # FIX: never silently replace a file someone else changed with a stale in-memory copy.
+            answer = QMessageBox.warning(
+                self,
+                FILE_CHANGED_ON_DISK_TITLE,
+                MSG_FILE_CHANGED_ON_DISK.format(path=path),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
         try:
             with Path(path).open("w", encoding=CSV_ENCODING, errors=CSV_ENCODE_ERRORS, newline="") as handle:
                 handle.write(format_csv_record(self._model.column_names))
@@ -1704,6 +1732,7 @@ class CsvGuiApp(QMainWindow):
         except OSError as error:
             self._show_message(MSG_SAVE_ERROR.format(error=java_io_message(error)))
             return False
+        self._disk_stamp = _file_stamp(path)
         self._model.mark_clean()
         return True
 
