@@ -48,7 +48,7 @@ from PySide6.QtCore import (
     QUrl,
     Signal,
 )
-from PySide6.QtGui import QAction, QDesktopServices, QKeyEvent, QMouseEvent
+from PySide6.QtGui import QAction, QBrush, QCloseEvent, QColor, QDesktopServices, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -233,6 +233,19 @@ STEP_ONLINE_SEARCHES: Final[tuple[tuple[str, str, str, str], ...]] = (
     ("Component Search Engine", "https://componentsearchengine.com/search", "term", "{part}"),
     ("Google", "https://www.google.com/search", "q", '{manufacturer} "{part}" STEP 3D model'),
 )
+
+# --- Tracking unsaved changes / saving on close ------------------------------------------
+# Translucent so the highlight reads on both light and dark palettes.
+MODIFIED_CELL_COLOR: Final[QColor] = QColor(255, 190, 0, 90)
+ADDED_ROW_COLOR: Final[QColor] = QColor(0, 190, 60, 70)
+MODIFIED_CELL_TOOLTIP: Final[str] = "Changed (unsaved). Original value: {original}"
+ADDED_ROW_TOOLTIP: Final[str] = "New row (unsaved)"
+EMPTY_VALUE_TEXT: Final[str] = "(empty)"
+WINDOW_TITLE_WITH_FILE: Final[str] = "{file}[*] - {app}"  # [*] shows '*' while there are unsaved changes
+STATUS_NO_CHANGES: Final[str] = "No unsaved changes"
+STATUS_CHANGES: Final[str] = "Unsaved changes: {cells} cell(s) modified in {rows} row(s), {added} row(s) added"
+CLOSE_SAVE_FAILED_TITLE: Final[str] = "Save Failed"
+MSG_CLOSE_SAVE_FAILED: Final[str] = "Your changes could not be saved to '{path}'.\n\nClose anyway and discard them?"
 
 # --- CSV I/O (Apache Commons CSV CSVFormat.DEFAULT semantics) ---------------------
 CSV_ENCODING: Final[str] = "utf-8"  # Java 18+ FileReader/FileWriter default (JEP 400)
@@ -686,13 +699,28 @@ Cell = str | None  # None mirrors the nulls DefaultTableModel pads short rows wi
 _ModelIndex = QModelIndex | QPersistentModelIndex
 
 
+def _same_cell(first: Cell, second: Cell) -> bool:
+    """Cells are compared as saved: a null cell is written as an empty field."""
+    return (first or "") == (second or "")
+
+
 class CsvTableModel(QAbstractTableModel):
-    """``DefaultTableModel`` with a fixed column set; every cell is editable."""
+    """``DefaultTableModel`` with a fixed column set; every cell is editable.
+
+    Also tracks unsaved changes against a baseline (the rows as last loaded or saved):
+    changed cells and rows added since then are highlighted, and ``changesChanged``
+    fires whenever the set of changes may have changed. The app never deletes or
+    reorders source rows (sorting happens in the proxy), so rows are compared by index.
+    """
+
+    changesChanged = Signal()
 
     def __init__(self, column_names: Sequence[str], parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._column_names: tuple[str, ...] = tuple(column_names)
         self._rows: list[list[Cell]] = []
+        self._baseline: list[tuple[Cell, ...]] = []
+        self._modified_cells: set[tuple[int, int]] = set()
 
     # --- Qt interface -----------------------------------------------------------
     def rowCount(self, parent: _ModelIndex = QModelIndex()) -> int:  # noqa: B008, N802
@@ -702,10 +730,25 @@ class CsvTableModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(self._column_names)
 
     def data(self, index: _ModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> object:
-        if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
+        if not index.isValid():
             return None
-        value = self._rows[index.row()][index.column()]
-        return "" if value is None else value  # JTable renders null as an empty cell
+        row, column = index.row(), index.column()
+        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
+            value = self._rows[row][column]
+            return "" if value is None else value  # JTable renders null as an empty cell
+        if role == Qt.ItemDataRole.BackgroundRole:
+            if self.is_row_added(row):
+                return QBrush(ADDED_ROW_COLOR)
+            if (row, column) in self._modified_cells:
+                return QBrush(MODIFIED_CELL_COLOR)
+            return None
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if self.is_row_added(row):
+                return ADDED_ROW_TOOLTIP
+            if (row, column) in self._modified_cells:
+                return MODIFIED_CELL_TOOLTIP.format(original=self._baseline[row][column] or EMPTY_VALUE_TEXT)
+            return None
+        return None
 
     def setData(self, index: _ModelIndex, value: object, role: int = Qt.ItemDataRole.EditRole) -> bool:  # noqa: N802
         if not index.isValid() or role != Qt.ItemDataRole.EditRole:
@@ -733,28 +776,90 @@ class CsvTableModel(QAbstractTableModel):
         return self._column_names
 
     def clear(self) -> None:
-        """``setRowCount(0)``."""
+        """``setRowCount(0)``; also forgets the baseline."""
         self.beginResetModel()
         self._rows.clear()
+        self._baseline.clear()
+        self._modified_cells.clear()
         self.endResetModel()
+        self.changesChanged.emit()
+
+    def _normalized(self, row: Sequence[Cell]) -> list[Cell]:
+        """Truncate / null-pad a row to the column count, as ``addRow`` does."""
+        width = len(self._column_names)
+        return [*row[:width], *([None] * (width - len(row)))]
 
     def append_rows(self, rows: Sequence[Sequence[Cell]]) -> None:
         """``addRow`` for each row: truncated / null-padded to the column count."""
         if not rows:
             return
         first = len(self._rows)
-        width = len(self._column_names)
         self.beginInsertRows(QModelIndex(), first, first + len(rows) - 1)
-        self._rows.extend([*row[:width], *([None] * (width - len(row)))] for row in rows)
+        self._rows.extend(self._normalized(row) for row in rows)
         self.endInsertRows()
+        self.changesChanged.emit()
 
     def value_at(self, row: int, column: int) -> Cell:
         return self._rows[row][column]
 
     def set_value_at(self, row: int, column: int, value: str) -> None:
         self._rows[row][column] = value
+        if not self.is_row_added(row):
+            if _same_cell(value, self._baseline[row][column]):
+                self._modified_cells.discard((row, column))
+            else:
+                self._modified_cells.add((row, column))
         index = self.index(row, column)
-        self.dataChanged.emit(index, index, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole])
+        self.dataChanged.emit(
+            index,
+            index,
+            [
+                Qt.ItemDataRole.DisplayRole,
+                Qt.ItemDataRole.EditRole,
+                Qt.ItemDataRole.BackgroundRole,
+                Qt.ItemDataRole.ToolTipRole,
+            ],
+        )
+        self.changesChanged.emit()
+
+    # --- unsaved-change tracking ----------------------------------------------------
+    def mark_clean(self, baseline: Sequence[Sequence[Cell]] | None = None) -> None:
+        """Make ``baseline`` (default: the current rows) the "saved" state that changes
+        are measured against, e.g. after a load (raw file rows) or a successful save."""
+        source = self._rows if baseline is None else baseline
+        self._baseline = [tuple(self._normalized(row)) for row in source]
+        self._modified_cells = {
+            (row, column)
+            for row, values in enumerate(self._rows[: len(self._baseline)])
+            for column, value in enumerate(values)
+            if not _same_cell(value, self._baseline[row][column])
+        }
+        if self._rows:
+            self.dataChanged.emit(
+                self.index(0, 0),
+                self.index(len(self._rows) - 1, len(self._column_names) - 1),
+                [Qt.ItemDataRole.BackgroundRole, Qt.ItemDataRole.ToolTipRole],
+            )
+        self.changesChanged.emit()
+
+    def is_row_added(self, row: int) -> bool:
+        return row >= len(self._baseline)
+
+    @property
+    def added_row_count(self) -> int:
+        return max(len(self._rows) - len(self._baseline), 0)
+
+    @property
+    def modified_cell_count(self) -> int:
+        return len(self._modified_cells)
+
+    @property
+    def modified_row_count(self) -> int:
+        return len({row for row, _column in self._modified_cells})
+
+    @property
+    def has_changes(self) -> bool:
+        return bool(self._modified_cells) or len(self._rows) != len(self._baseline)
 
     def column_values(self, column: int) -> Iterator[Cell]:
         return (row[column] for row in self._rows)
@@ -1091,6 +1196,10 @@ class CsvGuiApp(QMainWindow):
 
         self._build_layout()
         self._build_menu()
+        self._changes_label = QLabel()
+        self.statusBar().addWidget(self._changes_label)
+        self._model.changesChanged.connect(self._update_change_display)
+        self._update_change_display()
         self._key_bindings = WindowKeyBindings(
             self,
             {
@@ -1246,6 +1355,60 @@ class CsvGuiApp(QMainWindow):
     @edt_guard
     def _on_selection_changed(self, *_signal_args: object) -> None:
         self.update_text_fields()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        """Save unsaved changes before closing; stay open if that fails and the user says so."""
+        try:
+            may_close = self.save_before_close()
+        except Exception:  # noqa: BLE001 - never trap the user in a window that cannot close
+            traceback.print_exc(file=sys.stderr)
+            may_close = True
+        if may_close:
+            event.accept()
+        else:
+            event.ignore()
+
+    # --- unsaved changes -----------------------------------------------------------------
+    def _update_change_display(self) -> None:
+        if self._current_file_name:
+            self.setWindowTitle(
+                WINDOW_TITLE_WITH_FILE.format(file=Path(self._current_file_name).name, app=APP_WINDOW_TITLE)
+            )
+        else:
+            self.setWindowTitle(APP_WINDOW_TITLE)
+        self.setWindowModified(self._model.has_changes)
+        if self._model.has_changes:
+            self._changes_label.setText(
+                STATUS_CHANGES.format(
+                    cells=self._model.modified_cell_count,
+                    rows=self._model.modified_row_count,
+                    added=self._model.added_row_count,
+                )
+            )
+        else:
+            self._changes_label.setText(STATUS_NO_CHANGES)
+
+    def _commit_open_cell_editor(self) -> None:
+        """Take focus off an in-table cell editor so the delegate commits what was typed."""
+        focus = QApplication.focusWidget()
+        if focus is not None and self._table.isAncestorOf(focus):
+            focus.clearFocus()
+
+    def save_before_close(self) -> bool:
+        """Save if anything changed. Returns whether the window may close."""
+        self._commit_open_cell_editor()
+        if not self._model.has_changes:
+            return True
+        if self.save_csv(show_success=False):
+            return True
+        answer = QMessageBox.question(
+            self,
+            CLOSE_SAVE_FAILED_TITLE,
+            MSG_CLOSE_SAVE_FAILED.format(path=self._current_file_name),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
 
     # --- helpers -----------------------------------------------------------------------
     @edt_guard
@@ -1450,18 +1613,15 @@ class CsvGuiApp(QMainWindow):
         )
         if not path:
             return False  # user cancelled
-        # JAVA PARITY: the dialog path does NOT update the current file name, so a later
-        # save still overwrites the startup file. See review item 1.
+        # FIX (deviates from Java, which kept saving to the startup file): Save, and the
+        # automatic save on close, now write to the file that was actually opened.
         return self._load_csv_file(path)
 
     def open_csv_path(self, file_name: str) -> bool:
         if not Path(file_name).is_file():
             self._show_message(MSG_FILE_NOT_FOUND.format(path=file_name))
             return False
-        if self._load_csv_file(file_name):
-            self._current_file_name = file_name
-            return True
-        return False
+        return self._load_csv_file(file_name)
 
     def _load_csv_file(self, path: str) -> bool:
         if not Path(path).is_file():
@@ -1469,6 +1629,9 @@ class CsvGuiApp(QMainWindow):
             return False
 
         self._model.clear()  # JAVA PARITY: cleared before parsing, so a failed load empties the table
+        # Until the load succeeds the table does not hold a file's contents, so there is
+        # nothing to save to: never let a partial load overwrite the previous file on close.
+        self._current_file_name = ""
         loaded: list[list[Cell]] = []
         repairs: list[str] = []
         try:
@@ -1486,8 +1649,11 @@ class CsvGuiApp(QMainWindow):
                             print(LOG_ROW_ERROR.format(record=record, error=row_error), file=sys.stderr)
             finally:
                 # Rows parsed before a failure stay in the table, as with Java's per-row addRow.
+                as_read = [list(row) for row in loaded]
                 repairs = self._repair_excel_errors(loaded)
                 self._model.append_rows(loaded)
+                # The file as read is the baseline, so Excel repairs show up as unsaved changes.
+                self._model.mark_clean(as_read)
                 self._proxy.invalidate()
         except OSError as error:
             self._show_message(MSG_READ_ERROR.format(error=java_io_message(error)))
@@ -1495,6 +1661,8 @@ class CsvGuiApp(QMainWindow):
         except Exception as error:  # noqa: BLE001 - mirrors Java's catch (Exception e)
             self._show_message(MSG_UNEXPECTED_ERROR.format(error=error))
             return False
+        self._current_file_name = path
+        self._update_change_display()
         for message in repairs:
             self._show_message(message)
         return True
@@ -1516,21 +1684,26 @@ class CsvGuiApp(QMainWindow):
                 messages.append(MSG_EXCEL_REPAIRED.format(count=count, column=column_name, error=error, value=value))
         return messages
 
-    def save_csv(self) -> None:
+    def save_csv(self, show_success: bool = True) -> bool:
+        """Write the table to the current file. Returns whether it was saved."""
         path = self._current_file_name
-        if not Path(path).is_file():
+        if not path or not Path(path).is_file():
             self._show_message(MSG_FILE_NOT_FOUND.format(path=path))
-            return
+            return False
         try:
             with Path(path).open("w", encoding=CSV_ENCODING, errors=CSV_ENCODE_ERRORS, newline="") as handle:
                 handle.write(format_csv_record(self._model.column_names))
                 handle.writelines(  # model order: hidden/filtered rows are saved too
                     format_csv_record(["" if cell is None else cell for cell in row]) for row in self._model.iter_rows()
                 )
-                # JAVA PARITY: success is reported before the writer is flushed/closed.
-                self._show_message(MSG_SAVE_SUCCESS.format(path=path))
+                if show_success:
+                    # JAVA PARITY: success is reported before the writer is flushed/closed.
+                    self._show_message(MSG_SAVE_SUCCESS.format(path=path))
         except OSError as error:
             self._show_message(MSG_SAVE_ERROR.format(error=java_io_message(error)))
+            return False
+        self._model.mark_clean()
+        return True
 
     def search_database(self) -> None:
         terms = java_split_literal(self._search_field.text().lower(), SEARCH_TERM_SEPARATOR)
